@@ -1,19 +1,34 @@
 #!/usr/bin/env python3
 """Smalls - Peewee Database Aid."""
 
+# smalls ships as one module (also copied as ./smalls.py), so it stays one file.
+# pylint: disable=too-many-lines
+
 # Python Modules
 import configparser
 import os
 import re
 import subprocess
 import sys
+import time
 from datetime import datetime
 from glob import glob
 from importlib import import_module
+from urllib.parse import parse_qs, unquote, urlsplit
 
 # PIP Modules
 import click
-from peewee import AutoField, CharField, DatabaseError, DateTimeField, Model
+from peewee import (
+    AutoField,
+    CharField,
+    DatabaseError,
+    DateTimeField,
+    InterfaceError,
+    Model,
+    MySQLDatabase,
+    PostgresqlDatabase,
+    SqliteDatabase,
+)
 from playhouse.shortcuts import ThreadSafeDatabaseMetadata
 from rich import print as rprint
 
@@ -62,6 +77,18 @@ SMALLS_VERSION_CONFIGURED = bool(os.getenv("SMALLS_VERSION")) or CONFIG.has_opti
 # has to be asked for, never inferred from an image version alone.
 ALLOW_AUTO_ROLLBACK = _env_flag("SMALLS_ALLOW_AUTO_ROLLBACK")
 
+# How long `start` keeps retrying a database it cannot reach, in seconds. Kept as
+# text here and parsed by `start`, so a bad value cannot break `smalls --help`.
+WAIT_TIMEOUT = _get_setting("SMALLS_WAIT_TIMEOUT", "wait_timeout", "300")
+
+# Scripts `start` runs after migrating, comma separated, in order.
+POST_SCRIPTS = _get_setting("SMALLS_POST_SCRIPTS", "post_scripts")
+
+# The database is expected to be set up already: an empty migration history is an
+# error, never a fresh database to fill. Without it, a database that lost its
+# tables looks exactly like a new one and gets every migration replayed on it.
+EXPECT_EXISTING = _env_flag("SMALLS_EXPECT_EXISTING")
+
 
 # Not bound to a database here: connect_database() does that once a command runs.
 class MigrationHistory(Model):
@@ -80,12 +107,15 @@ class MigrationHistory(Model):
         model_metadata_class = ThreadSafeDatabaseMetadata
 
 
-def connect_database():
-    """Bind MigrationHistory to the project's database and create its table.
+# "migration_history": legacy_table_names=False turns the class name into this.
+HISTORY_TABLE = MigrationHistory._meta.table_name  # pylint: disable=no-member,W0212
 
-    Every command calls this first. It is not done at import time so that
-    `smalls --help` and `smalls <command> --help` work with no config.ini and
-    no database.
+
+def _load_database():
+    """Import the project's Peewee database object, without connecting to it.
+
+    It is not done at import time so that `smalls --help` and
+    `smalls <command> --help` work with no config.ini and no database.
     """
     if not MODEL_NAME:
         rprint(
@@ -100,14 +130,114 @@ def connect_database():
     if os.getcwd() not in sys.path:
         sys.path.insert(0, os.getcwd())
 
-    database = getattr(import_module(MODEL_NAME), OBJECT_NAME)
+    return getattr(import_module(MODEL_NAME), OBJECT_NAME)
+
+
+def connect_database():
+    """Bind MigrationHistory to the project's database and create its table.
+
+    Every command calls this first. Under SMALLS_EXPECT_EXISTING a missing
+    table is an error instead: the database was supposed to be set up already.
+    """
+    database = _load_database()
     MigrationHistory.bind(database, bind_refs=False, bind_backrefs=False)
 
     # Check if the MigrationHistory table exists
-    if not database.table_exists(MigrationHistory):
+    if not history_table_exists(database):
+        if EXPECT_EXISTING:
+            rprint(
+                "[red]The migration_history table does not exist and "
+                "SMALLS_EXPECT_EXISTING is set, so this database was expected to "
+                "be set up already. Not creating it. Check that smalls points at "
+                "the right database.[/red]"
+            )
+            sys.exit(1)
         # If the table doesn't exist, create it
         database.create_tables([MigrationHistory])
         rprint("[red]Table MigrationHistory created.[/red]")
+    return database
+
+
+def history_table_exists(database):
+    """Whether migration_history exists where the history queries will find it.
+
+    Peewee's PostgreSQL table_exists() only looks in the `public` schema, while
+    the queries themselves follow the connection's search_path. to_regclass()
+    resolves the name exactly the way those queries do.
+    """
+    if _engine(database) == "postgres":
+        cursor = database.execute_sql(
+            "SELECT to_regclass(%s) IS NOT NULL", (HISTORY_TABLE,)
+        )
+        return bool(cursor.fetchone()[0])
+    return database.table_exists(MigrationHistory)
+
+
+# Every relation outside the system schemas: tables, partitioned tables, views,
+# materialized views, sequences and foreign tables, in any schema. Left out are
+# migration_history itself, sequences owned by a table (the table already
+# counts, and migration_history owns one), and objects that belong to an
+# extension (installing PostGIS does not make a database hold data).
+POSTGRES_OBJECTS_SQL = """
+SELECT n.nspname || '.' || c.relname
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+  AND n.nspname !~ '^pg_toast'
+  AND n.nspname !~ '^pg_temp_'
+  AND c.oid IS DISTINCT FROM to_regclass(%s)
+  AND NOT EXISTS (
+    SELECT 1 FROM pg_depend d
+    WHERE d.classid = 'pg_class'::regclass
+      AND d.objid = c.oid
+      AND d.deptype IN ('a', 'i', 'e')
+  )
+ORDER BY 1
+"""
+
+
+def schema_objects(database):
+    """Names of everything in the database except smalls' own history table.
+
+    Anything listed means the database holds data, so `start --first-install`
+    must not run the init script on it. Views and sequences count as well as
+    tables.
+    """
+    engine = _engine(database)
+    if engine == "postgres":
+        sql, params = POSTGRES_OBJECTS_SQL, (HISTORY_TABLE,)
+    elif engine == "mysql":
+        sql = (
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = DATABASE() AND table_name <> %s "
+            "ORDER BY table_name"
+        )
+        params = (HISTORY_TABLE,)
+    elif engine == "sqlite":
+        # Tables, views, indexes and triggers, but not SQLite's internal
+        # sqlite_* objects nor anything attached to migration_history.
+        sql = (
+            "SELECT name FROM sqlite_master "
+            "WHERE name NOT LIKE 'sqlite\\_%' ESCAPE '\\' AND tbl_name <> ? "
+            "ORDER BY name"
+        )
+        params = (HISTORY_TABLE,)
+    else:
+        return [table for table in database.get_tables() if table != HISTORY_TABLE]
+    return [name for name, in database.execute_sql(sql, params).fetchall()]
+
+
+def refuse_empty_history():
+    """Exit 1 when SMALLS_EXPECT_EXISTING is set and nothing was ever migrated."""
+    if EXPECT_EXISTING and latest_migration() is None:
+        rprint(
+            "[red]The migration history is empty and SMALLS_EXPECT_EXISTING is "
+            "set. Refusing to apply every migration to a database that should "
+            "already have them. Check that smalls points at the right "
+            "database.[/red]"
+        )
+        sys.exit(1)
 
 
 def latest_migration():
@@ -144,6 +274,7 @@ def migrate(number=0):
     """Run migrations on the database"""
 
     connect_database()
+    refuse_empty_history()
 
     if number and not re.fullmatch(r"\d{4}", str(number)):
         rprint(" [red]Number not in correct format! Must be 4 digits.[/red]")
@@ -274,13 +405,16 @@ def status():
             rprint(f"Future Migration:    [grey70]{file}[/grey70]")
 
 
-def _run_script(path):
+def _run_script(path, required=False):
     """Run a project script, failing loudly if it does.
 
     os.system discarded the exit status, so `smalls.py seed` exited 0 even when
-    the seed script died.
+    the seed script died. A missing script is skipped, unless `required`.
     """
     if not os.path.isfile(path):
+        if required:
+            rprint(f"[red]{path} not found.[/red]")
+            sys.exit(1)
         rprint(f"[yellow]{path} not found, nothing to run.[/yellow]")
         return
     try:
@@ -315,6 +449,7 @@ def magic():
     """Run magic"""
 
     connect_database()
+    refuse_empty_history()
 
     last_migration = latest_migration()
 
@@ -323,6 +458,11 @@ def magic():
         lets_migrate()
         return
 
+    run_magic(last_migration)
+
+
+def run_magic(last_migration):
+    """Migrate forward, or roll back when allowed, from a non-empty history."""
     container_version = version_to_tuple(SMALLS_VERSION)
     database_version = version_to_tuple(last_migration.version)
 
@@ -364,6 +504,63 @@ def magic():
             )
 
 
+@cli.command()
+@click.option(
+    "--first-install",
+    is_flag=True,
+    help="Set up an empty database: run the init script, then every migration.",
+)
+def start(first_install):
+    """Wait for the database, then migrate it (for container startup)
+
+    Retries a database it cannot reach for up to SMALLS_WAIT_TIMEOUT seconds.
+    Never creates a database: a missing one is an error.  An empty migration
+    history is an error too, unless --first-install is given and the database
+    has no tables.  With history present it does what `magic` does.  Then it
+    runs SMALLS_POST_SCRIPTS in order.
+    """
+    timeout = wait_timeout()
+    database = _load_database()
+    _wait_for_database(database, timeout)
+
+    MigrationHistory.bind(database, bind_refs=False, bind_backrefs=False)
+    try:
+        has_history_table = history_table_exists(database)
+        last_migration = latest_migration() if has_history_table else None
+        other_objects = [] if last_migration is not None else schema_objects(database)
+    except (DatabaseError, InterfaceError) as error:
+        rprint(f"[red]Could not inspect the database: {error}[/red]")
+        sys.exit(1)
+
+    if last_migration is not None:
+        run_magic(last_migration)
+    else:
+        if other_objects:
+            shown = ", ".join(other_objects[:5])
+            more = "" if len(other_objects) <= 5 else ", ..."
+            rprint(
+                f"[red]The database holds {len(other_objects)} object(s) "
+                f"({shown}{more}) but no migration history, so smalls cannot "
+                "tell which migrations they already have. Refusing to touch "
+                "it. Restore the migration_history table, or check that "
+                "smalls points at the right database.[/red]"
+            )
+            sys.exit(1)
+        if not first_install:
+            rprint(
+                "[red]The database is empty: no tables and no migration "
+                "history. smalls start does not set up databases on its own. "
+                "If this really is a new install, run the first-install job "
+                "(smalls start --first-install) once.[/red]"
+            )
+            sys.exit(1)
+        first_install_database(database)
+
+    for script in post_scripts():
+        rprint(f"Running post script: [sky_blue2]{script}[/sky_blue2]")
+        _run_script(script, required=True)
+
+
 # Utilities ===================================================================
 def version_to_tuple(version_str):
     """Convert '1.9.4' to (1, 9, 4) so versions compare numerically.
@@ -384,6 +581,261 @@ def version_to_tuple(version_str):
             f"[yellow]Warning: could not parse version {version_str!r} as numbers.[/yellow]"
         )
         return (0,)
+
+
+def wait_timeout():
+    """SMALLS_WAIT_TIMEOUT as whole seconds, or exit 1 if it is not one."""
+    try:
+        seconds = int(WAIT_TIMEOUT)
+    except ValueError:
+        seconds = -1
+    if seconds < 0:
+        rprint(
+            f"[red]SMALLS_WAIT_TIMEOUT must be a whole number of seconds, "
+            f"got {WAIT_TIMEOUT!r}.[/red]"
+        )
+        sys.exit(1)
+    return seconds
+
+
+def post_scripts():
+    """SMALLS_POST_SCRIPTS as a list of paths, in the order given."""
+    return [script.strip() for script in POST_SCRIPTS.split(",") if script.strip()]
+
+
+def first_install_database(database):
+    """Set up a database that has no tables: init script, then every migration.
+
+    Only reached from `start --first-install` after checking the database is
+    empty. The init script must exist here: "nothing to run" would leave the
+    base schema missing and the migrations would fail against it.
+    """
+    rprint(f"First install: running [sky_blue2]{INIT_SCRIPT}[/sky_blue2]")
+    _run_script(INIT_SCRIPT, required=True)
+    database.create_tables([MigrationHistory])
+    lets_migrate()
+
+
+# Waiting for the database ----------------------------------------------------
+# `start` runs at container startup, often before the database server is up.
+# A failed connection is retried, and only looked at closely enough to fail fast
+# when retrying cannot help: the database does not exist, or the credentials are
+# wrong. What is learned here is only ever reported; smalls never creates or
+# drops a database or a schema because of it.
+MISSING, AUTH, RETRY = "missing", "auth", "retry"
+
+# MySQL server error codes.
+MYSQL_UNKNOWN_DATABASE = 1049
+# 1045: bad user or password. 1044: the user may not use this database.
+MYSQL_ACCESS_DENIED = (1044, 1045)
+
+# How long one diagnostic connection may take when no deadline is given.
+PROBE_TIMEOUT = 10
+
+POSTGRES_AUTH_RE = re.compile(
+    r"password authentication failed|role \".*\" does not exist"
+)
+
+
+def _unwrap(database):
+    """The real database behind a DatabaseProxy, or the database itself."""
+    return getattr(database, "obj", database)
+
+
+def _engine(database):
+    """'postgres', 'mysql', 'sqlite' or 'other', from the Peewee class."""
+    database = _unwrap(database)
+    if isinstance(database, PostgresqlDatabase):
+        return "postgres"
+    if isinstance(database, MySQLDatabase):
+        return "mysql"
+    if isinstance(database, SqliteDatabase):
+        return "sqlite"
+    return "other"
+
+
+def _sqlite_missing(database):
+    """True when a SQLite database file does not exist.
+
+    Checked before connecting, because connecting creates the file. A `file:`
+    URI (only a URI when the database was given uri=True) is checked by its path
+    part. False whenever smalls cannot tell, such as an in-memory database or
+    a URI naming another host.
+    """
+    database = _unwrap(database)
+    path = database.database
+    if not path or path == ":memory:":
+        return False
+    if database.connect_params.get("uri") and path.startswith("file:"):
+        parts = urlsplit(path)
+        if parts.netloc not in ("", "localhost"):
+            return False
+        if parse_qs(parts.query).get("mode") == ["memory"]:
+            return False
+        path = unquote(parts.path)
+        if not path or path == ":memory:":
+            return False
+    return not os.path.exists(path)
+
+
+def _driver_code(error):
+    """The numeric code a MySQL driver put first in its error args, if any.
+
+    Peewee re-raises driver errors as its own class with the driver's error as
+    the first argument, followed by the driver's own arguments.
+    """
+    candidates = [error, *error.args, error.__cause__, error.__context__]
+    for candidate in candidates:
+        if isinstance(candidate, BaseException) and candidate.args:
+            candidate = candidate.args[0]
+        if isinstance(candidate, int) and not isinstance(candidate, bool):
+            return candidate
+    return None
+
+
+def _bounded_params(database, seconds):
+    """`database`'s connect params with a connect_timeout of at most `seconds`.
+
+    At least 1 second, and never longer than a connect_timeout the project
+    already set. Empty for engines without that setting (SQLite connects
+    locally; for other engines the wait is only bounded between attempts).
+    """
+    database = _unwrap(database)
+    if _engine(database) not in ("postgres", "mysql"):
+        return {}
+    limit = max(1, int(seconds))
+    try:
+        configured = int(database.connect_params.get("connect_timeout") or 0)
+    except (TypeError, ValueError):
+        configured = 0
+    if configured > 0:
+        limit = min(limit, configured)
+    return {**database.connect_params, "connect_timeout": limit}
+
+
+def _connect_bounded(database, seconds):
+    """Open `database`'s connection, giving up after about `seconds`.
+
+    A server that accepts the TCP connection but never answers would otherwise
+    hold the connect forever. The timeout is only set for this one connect:
+    the project's database object keeps its own settings.
+    """
+    bounded = _bounded_params(database, seconds)
+    if not bounded:
+        database.connect(reuse_if_open=True)
+        return
+    saved = database.connect_params
+    database.connect_params = bounded
+    try:
+        database.connect(reuse_if_open=True)
+    finally:
+        database.connect_params = saved
+
+
+def _postgres_database_exists(database, seconds=PROBE_TIMEOUT):
+    """Ask the `postgres` maintenance database whether `database` exists.
+
+    True or False when the server answered, None when it could not be asked
+    (server down or not answering within `seconds`, no access to the
+    maintenance database).
+    """
+    try:
+        probe = type(database)("postgres", **_bounded_params(database, seconds))
+    except Exception:  # pylint: disable=broad-exception-caught
+        return None
+    try:
+        probe.connect()
+        cursor = probe.execute_sql(
+            "SELECT 1 FROM pg_database WHERE datname = %s", (database.database,)
+        )
+        return cursor.fetchone() is not None
+    except (DatabaseError, InterfaceError):
+        return None
+    finally:
+        if not probe.is_closed():
+            probe.close()
+
+
+def _classify_failure(database, error, seconds=PROBE_TIMEOUT):
+    """MISSING, AUTH or RETRY for a failed connection to `database`.
+
+    A diagnostic connection, if one is needed, gives up after `seconds`.
+    """
+    database = _unwrap(database)
+    engine = _engine(database)
+    if engine == "postgres":
+        if POSTGRES_AUTH_RE.search(str(error)):
+            return AUTH
+        if _postgres_database_exists(database, seconds) is False:
+            return MISSING
+    elif engine == "mysql":
+        code = _driver_code(error)
+        if code == MYSQL_UNKNOWN_DATABASE:
+            return MISSING
+        if code in MYSQL_ACCESS_DENIED:
+            return AUTH
+    return RETRY
+
+
+def _missing_database_exit(database):
+    """Report a database that does not exist and exit 1."""
+    rprint(
+        f"[red]Database {_unwrap(database).database!r} does not exist. smalls "
+        "never creates databases: create it through infrastructure, then run "
+        "again.[/red]"
+    )
+    sys.exit(1)
+
+
+def _wait_for_database(database, timeout):
+    """Connect to `database`, retrying with backoff for up to `timeout` seconds.
+
+    Exits 1 at once when the database is missing or the credentials are
+    rejected, and exits 1 once the timeout is spent. For PostgreSQL and MySQL
+    each attempt and each diagnostic connection is itself cut off at the
+    remaining time, so a server that accepts connections but never answers
+    cannot hold `start` past the timeout. Other engines have no such setting
+    here, so for them one hanging attempt can outlast it.
+    """
+    real = _unwrap(database)
+    if real is None or getattr(real, "deferred", False):
+        rprint("[red]The database object is not initialized.[/red]")
+        sys.exit(1)
+    if _engine(real) == "sqlite" and _sqlite_missing(real):
+        _missing_database_exit(real)
+
+    deadline = time.monotonic() + timeout
+    delay = 1
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            _connect_bounded(real, deadline - time.monotonic())
+            if attempt > 1:
+                rprint(f"[green]Connected on attempt {attempt}.[/green]")
+            return
+        except (DatabaseError, InterfaceError) as error:
+            verdict = _classify_failure(real, error, deadline - time.monotonic())
+            if verdict == MISSING:
+                _missing_database_exit(real)
+            if verdict == AUTH:
+                rprint(f"[red]The database rejected the credentials: {error}[/red]")
+                sys.exit(1)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                rprint(
+                    f"[red]Could not connect to the database: {error}[/red]\n"
+                    f"[red]Gave up after {attempt} attempt(s) "
+                    f"(SMALLS_WAIT_TIMEOUT={timeout}s).[/red]"
+                )
+                sys.exit(1)
+            wait = min(delay, remaining)
+            rprint(
+                f"[yellow]Database not reachable (attempt {attempt}): {error}. "
+                f"Retrying in {wait:g}s.[/yellow]"
+            )
+            time.sleep(wait)
+            delay = min(delay * 2, 30)
 
 
 def magic_rollback():
