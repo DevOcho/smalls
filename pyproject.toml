@@ -1,6 +1,6 @@
 [project]
 name = "smalls"
-version = "0.2.0"
+version = "0.3.0"
 description = "Python Peewee Database Aid - Migration / Rollback, Init, Seed, and Status"
 authors = [{ name = "Kenny Pyatt", email = "kenny.pyatt@gmail.com" }]
 license = "MIT"
@@ -16,7 +16,7 @@ classifiers = [
 dependencies = [
     "click>=8.1,<9.0",
     "rich>=13.0",
-    "peewee>=3.17.0,<4.0.0",
+    "peewee>=3.17.0,<5.0.0",
 ]
 
 [project.urls]
@@ -32,7 +32,9 @@ packages = [{ include = "smalls.py" }]
 
 [tool.poetry.group.dev.dependencies]
 pre-commit = "^4.0.0"
+psycopg2-binary = "^2.9.0"
 pylint = "^3.3.0"
+pymysql = "^1.1.0"
 pytest = "^8.3.0"
 
 [tool.pytest.ini_options]
