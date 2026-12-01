@@ -83,7 +83,7 @@ the copy.
 | Requirement | Version |
 |-------------|---------|
 | Python | 3.10 or newer |
-| peewee | 3.17 or newer (3.x) |
+| peewee | 3.17 or newer (3.x and 4.x) |
 | click | 8.1 or newer (8.x) |
 | rich | 13.0 or newer |
 | Database driver | Whatever your Peewee database needs |
