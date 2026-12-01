@@ -85,6 +85,33 @@ def test_missing_model_is_an_error(tmp_path):
     assert "No model configured" in result.stdout
 
 
+def test_empty_config_values_fall_back_to_env_and_defaults(project):
+    """A config.ini with blank keys (as CI templates write it) behaves like missing keys."""
+    (project / "config.ini").write_text(
+        "[smalls]\nMODEL=\nOBJECT=\nSMALLS_VERSION=\n", encoding="utf-8"
+    )
+    env = {"SMALLS_MODEL": "model", "SMALLS_VERSION": "1.0.0"}
+    assert run_smalls(project, "create", "first", env=env).returncode == 0
+
+    result = run_smalls(project, "migrate", env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert history(project) == [("0001_first", "1.0.0")]
+
+
+def test_blank_smalls_version_counts_as_not_configured(project):
+    """A blank smalls_version must not read as a downgrade to 0.0.0."""
+    assert run_smalls(project, "create", "first").returncode == 0
+    assert run_smalls(project, "migrate").returncode == 0
+    (project / "config.ini").write_text(
+        "[smalls]\nmodel=model\nobject=db\nsmalls_version=\n", encoding="utf-8"
+    )
+
+    result = run_smalls(project, "magic")
+    assert result.returncode == 1
+    assert "is not set" in result.stdout
+    assert "SMALLS_ALLOW_AUTO_ROLLBACK" not in result.stdout
+
+
 def test_create_migrate_status_rollback(project):
     """The model and migrations/ are found from the project root."""
     assert run_smalls(project, "create", "first").returncode == 0

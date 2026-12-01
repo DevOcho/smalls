@@ -47,11 +47,15 @@ CONFIG.read(os.environ.get("SMALLS_CONFIG", "config.ini"))
 
 
 def _get_setting(env_var: str, ini_key: str, default: str = "") -> str:
-    """Env var first, then config.ini, then the default."""
+    """Env var first, then config.ini, then the default.
+
+    A blank value counts as unset at both levels: CI templates often write every
+    key with nothing after the `=`.
+    """
     value = os.getenv(env_var)
     if value:
         return value
-    return CONFIG.get("smalls", ini_key, fallback=default)
+    return CONFIG.get("smalls", ini_key, fallback="") or default
 
 
 def _env_flag(env_var: str) -> bool:
@@ -69,8 +73,8 @@ SEED_SCRIPT = _get_setting("SMALLS_SEED_SCRIPT", "seed_script", "seed.py")
 # `magic` rolls back whenever its version is LOWER than the last stamped one, so a
 # process that simply has no config.ini and no env var would otherwise look like a
 # downgrade and roll the whole chain back.
-SMALLS_VERSION_CONFIGURED = bool(os.getenv("SMALLS_VERSION")) or CONFIG.has_option(
-    "smalls", "smalls_version"
+SMALLS_VERSION_CONFIGURED = bool(os.getenv("SMALLS_VERSION")) or bool(
+    CONFIG.get("smalls", "smalls_version", fallback="")
 )
 
 # `magic` only rolls back when this is set: a schema rollback destroys data, so it
